@@ -244,6 +244,49 @@ fn automatic_fir_width_exceeds_8192_and_retains_one_output_lsb_after_cancellatio
     assert!(!result.saturated);
 }
 
+#[test]
+fn parallel_bigint_mac_is_bit_identical_across_worker_counts() {
+    let format = BigQFormat::new(4, 192).unwrap();
+    let coefficient_format = BigQFormat::new(2, 256).unwrap();
+    let taps = 8_193_usize;
+    let coefficients = (0..taps)
+        .map(|tap| {
+            let mut raw = Integer::from(1) << 254_u32;
+            raw += tap;
+            if !tap.is_multiple_of(2) {
+                raw = -raw;
+            }
+            BigQ::from_raw(raw, coefficient_format).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let bank = PolyphaseFirBig::new(
+        BigFirSpec {
+            phase_count: 1,
+            taps_per_phase: taps,
+            input_format: format,
+            output_format: format,
+            coefficient_format,
+            accumulator_bits: None,
+        },
+        coefficients,
+    )
+    .unwrap();
+    let samples = (0..taps)
+        .map(|tap| BigQ::from_i64((tap as i64 % 257) - 128, format).unwrap())
+        .collect::<Vec<_>>();
+    let evaluate = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| bank.convolve(0, &samples, ROUND, ERROR).unwrap())
+    };
+    let single = evaluate(1);
+    for workers in [2, 3, 8, 32] {
+        assert_eq!(evaluate(workers), single);
+    }
+}
+
 // Independent finite-file oracle: absolute u128 coordinates, no PhaseClock,
 // Timeline, streaming history, or BigMac. Products are summed as raw integers.
 fn reference(

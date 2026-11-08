@@ -1,6 +1,7 @@
 //! Exact streaming measurement relative to the immediate pre-PCM signal.
 //! Includes dither, noise shaping and saturation; does not estimate a noise PSD.
 
+use rayon::prelude::*;
 use rug::Integer;
 use sexq::{BigQ, BigQFormat};
 use std::fmt;
@@ -94,16 +95,26 @@ impl PcmErrorMeter {
         }
         let signal_shift = self.stats.fractional_bits - self.format.fractional_bits();
         let pcm_shift = self.stats.fractional_bits - (self.target_bits - 1);
-        for (source, &pcm) in source.iter().zip(pcm) {
-            let mut error = Integer::from(pcm) << pcm_shift;
-            error -= source.raw().clone() << signal_shift;
-            error.abs_mut();
-            if error > self.stats.peak_raw {
-                self.stats.peak_raw.clone_from(&error);
-            }
-            error.square_mut();
-            self.stats.sum_squared_raw += error;
-        }
+        let (peak, sum_squared) = source
+            .par_iter()
+            .zip(pcm.par_iter())
+            .map(|(source, &pcm)| {
+                let mut error = Integer::from(pcm) << pcm_shift;
+                error -= source.raw().clone() << signal_shift;
+                error.abs_mut();
+                let peak = error.clone();
+                error.square_mut();
+                (peak, error)
+            })
+            .reduce(
+                || (Integer::new(), Integer::new()),
+                |(left_peak, mut left_sum), (right_peak, right_sum)| {
+                    left_sum += right_sum;
+                    (left_peak.max(right_peak), left_sum)
+                },
+            );
+        self.stats.peak_raw = self.stats.peak_raw.clone().max(peak);
+        self.stats.sum_squared_raw += sum_squared;
         self.stats.samples = samples;
         Ok(())
     }

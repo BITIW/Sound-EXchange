@@ -1,6 +1,6 @@
 # SeX — Sound Exchange
 
-SeX is an implemented v0.1 offline-first audio processor. Its defining
+SeX is an implemented v0.2 offline-first audio processor. Its defining
 contract is a deterministic fixed-point signal path: quality has priority over
 latency, safe arithmetic never silently wraps, and a reproducible configuration
 must produce identical output bytes on every supported CPU.
@@ -13,6 +13,10 @@ Automatic arbitrary-Q FIR accumulators now use
 asymmetric negative endpoint, to avoid unnecessary guard bits.
 The [native and Q1.63 bank constructors](docs/exact-fir-admission.md) apply the
 same proof, with a separate accumulator check for extended Q65.63 input.
+Version 0.2 adds [deterministic multicore execution](docs/parallel-execution.md):
+long arbitrary-precision FIR sums, independent channels, bigint DSP/PCM work,
+bank admission, and bigint Kaiser phase design share one worker pool while
+retaining byte-identical output across worker counts.
 
 The [shared Rust library and standalone frontends](docs/library-frontends.md)
 now provide `sex-rate` for explicit rate conversion and `sex-analyze` for analysis.
@@ -78,6 +82,11 @@ on first use after the update; optimized caches remain compatible. See
 Big-endian targets select a portable SHA-256 backend automatically; the
 [experimental ARM big-endian qualification](docs/big-endian-qualification.md)
 records the dependency defect, regression and bounded platform evidence.
+
+Until-40k now has [opt-in resource quotas](docs/until-work-budgets.md): its
+bigint designer has no fixed coefficient-count ceiling and unset refinement or
+optimized-designer work budgets use the counter's full range. Explicit limits
+still apply; size arithmetic and mathematical checks remain enforced.
 
 The general streaming pipeline, bigint arithmetic, arbitrary-width coefficient
 designer, and bigint polyphase execution path now exist. `high`, `absurd`,

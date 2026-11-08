@@ -2,7 +2,7 @@
 
 The active goal is an offline-first Sound Exchange processor with exact rational
 rate scheduling, a deterministic fixed-point signal path, measurable quality,
-and no silent wrap. Quality takes priority over latency and throughput. The
+and no silent wrap. Quality takes priority over latency and throughput.
 The original 25-item v0.1 goal is complete; the audited disposition and current
 evidence are in [completion-audit.md](completion-audit.md). Later development
 may extend the project without retroactively changing the signed-off scope.
@@ -12,6 +12,15 @@ the implementation, executed checkpoints and explicit scope limits. It is an
 audit index; the separate [completion audit](completion-audit.md) records the
 sign-off. The former [open-item audit](goal-audit-open-items.md) retains the
 baseline failure and its verified resolution.
+
+## Current checkpoint: v0.2 deterministic multicore execution
+
+Long bigint FIR dot products, channel streams, bigint DSP/dither/PCM work,
+per-phase bank validation, and bigint Kaiser phase design now use a shared
+worker pool. BigQ FIR history uses immutable shared samples rather than cloning
+large GMP integers into every scratch window. Exact integer reductions and
+ordered merges preserve output identity across worker counts. See
+[deterministic multicore execution](parallel-execution.md).
 
 ## Current checkpoint: Until-40k 160/147 sampled qualification
 

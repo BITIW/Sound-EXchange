@@ -1310,8 +1310,10 @@ fn window_failures_preserve_output_and_do_not_substitute_kaiser() {
                 "dolph-chebyshev",
                 "--preset",
                 "until-40k",
+                "--refinement-coefficients",
+                "1",
             ],
-            "Dolph-Chebyshev series",
+            "cumulative coefficient limit",
             true,
         ),
         (
@@ -1391,7 +1393,7 @@ fn window_options_are_shared_strict_and_plan_does_not_materialize() {
     assert!(result.status.success());
     let report = String::from_utf8_lossy(&result.stdout);
     assert!(report.contains("window: dolph-chebyshev"));
-    assert!(report.contains("initial designer preflight: blocked:"));
+    assert!(!report.contains("initial designer preflight: blocked:"));
     assert!(!report.contains("qualified FIR sha256:"));
     assert!(!cache.exists());
 }
@@ -1913,7 +1915,9 @@ fn default_until_plan_reports_geometry_budgets_without_materializing() {
         "{plan}"
     );
     assert!(
-        plan.contains("cumulative limits: 42794880 coefficients, 5563334400 terms"),
+        plan.contains(
+            "cumulative limits: 18446744073709551615 coefficients, 18446744073709551615 terms"
+        ),
         "{plan}"
     );
     assert!(

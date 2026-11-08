@@ -57,6 +57,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -97,6 +122,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "either"
+version = "1.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -124,9 +155,9 @@ checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
 
 [[package]]
 name = "hybrid-array"
-version = "0.4.14"
+version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "707114b52a152fa7bdb290cd7cd5912d9467273b6d74e21b8d81aca1f8533f6b"
+checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "typenum",
 ]
@@ -154,6 +185,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "rug"
 version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -167,10 +218,11 @@ dependencies = [
 
 [[package]]
 name = "sex"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gmp-mpfr-sys",
  "hound",
+ "rayon",
  "rug",
  "sexdsp",
  "sexfir",
@@ -185,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "sexbench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sexq",
  "sexrate",
@@ -193,16 +245,18 @@ dependencies = [
 
 [[package]]
 name = "sexdsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "rayon",
  "rug",
  "sexq",
 ]
 
 [[package]]
 name = "sexfir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "rayon",
  "rug",
  "sexplan",
  "sexq",
@@ -213,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "sexfuzz"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sexio",
  "sexq",
@@ -222,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "sexio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hound",
  "sexq",
@@ -230,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "sexio-sndfile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libloading",
  "sexio",
@@ -239,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "sexplan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rug",
  "sexq",
@@ -248,15 +302,16 @@ dependencies = [
 
 [[package]]
 name = "sexq"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rug",
 ]
 
 [[package]]
 name = "sexrate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "rayon",
  "rug",
  "sexq",
 ]

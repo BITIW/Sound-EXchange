@@ -9,7 +9,7 @@ mod sealed {
 
 /// Supported input domains for the shared exact rational scheduler. Sealed so
 /// external sample implementations cannot introduce hidden rounding or floats.
-pub trait ResamplerSample: sealed::Sealed + Copy + std::fmt::Debug {
+pub trait ResamplerSample: sealed::Sealed + Copy + Send + Sync + std::fmt::Debug {
     const ZERO: Self;
 
     #[doc(hidden)]

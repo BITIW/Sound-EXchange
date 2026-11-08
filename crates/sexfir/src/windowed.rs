@@ -50,22 +50,10 @@ impl Spec {
         let count = phases
             .checked_mul(self.core.taps_per_phase)
             .ok_or(DesignError::CoefficientCountOverflow)?;
-        if count > MAX_BIG_COEFFICIENTS {
-            return Err(DesignError::BigCoefficientBudgetExceeded {
-                requested: count,
-                maximum: MAX_BIG_COEFFICIENTS,
-            });
-        }
         if matches!(self.core.window, WindowFunction::DolphChebyshev { .. }) {
-            let requested = count
+            count
                 .checked_mul(self.core.taps_per_phase)
                 .ok_or(DesignError::CoefficientCountOverflow)?;
-            if requested > MAX_DOLPH_SERIES_TERMS {
-                return Err(DesignError::DolphSeriesBudgetExceeded {
-                    requested,
-                    maximum: MAX_DOLPH_SERIES_TERMS,
-                });
-            }
         }
         Ok(count)
     }
@@ -399,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn window_preflight_rejects_insufficient_precision_and_expensive_dolph() {
+    fn window_preflight_checks_precision_without_an_implicit_work_quota() {
         let mut request = spec(WindowFunction::Hann, 96);
         request.core.working_precision_bits = 128;
         assert!(matches!(
@@ -420,10 +408,7 @@ mod tests {
             96,
         );
         request.core.taps_per_phase = 4097;
-        assert!(matches!(
-            request.preflight(),
-            Err(DesignError::DolphSeriesBudgetExceeded { .. })
-        ));
+        assert!(request.preflight().is_ok());
         request.core.window = WindowFunction::Hann;
         assert!(request.preflight().is_ok());
         request.core.window = WindowFunction::DolphChebyshev { attenuation_db: 0 };

@@ -1,6 +1,7 @@
 //! One arbitrary-precision signal pass for scan/render and same/rate-changing I/O.
 
 use super::*;
+use rayon::prelude::*;
 use sexdsp::arbitrary::{BigPipeline, BigStage};
 use sexdsp::big_dither::{BigDitherQuantizer, BigInterleavedDither};
 use sexdsp::pcm_error::{PcmErrorMeter, PcmErrorStats};
@@ -119,12 +120,11 @@ pub(super) struct SignalPeak {
 }
 impl SignalPeak {
     fn observe(&mut self, samples: &[BigQ]) {
-        for sample in samples {
-            let magnitude = sample.raw().clone().abs();
-            if magnitude > self.magnitude {
-                self.magnitude = magnitude;
-            }
-        }
+        let magnitude = samples
+            .par_iter()
+            .map(|sample| sample.raw().clone().abs())
+            .reduce(Integer::new, Integer::max);
+        self.magnitude = self.magnitude.clone().max(magnitude);
     }
 }
 
@@ -809,18 +809,22 @@ fn process_audio_with_reopen(
         |samples| {
             let render = if let Some(normalization) = &summary.normalization {
                 scaled.clear();
-                for sample in samples {
-                    scaled.push(
+                let rendered = samples
+                    .par_iter()
+                    .map(|sample| {
                         sample
                             .scale_ratio(
                                 &normalization.scale_numerator,
                                 &normalization.scale_denominator,
                                 round,
                                 OverflowPolicy::Error,
-                            )?
-                            .value,
-                    );
-                }
+                            )
+                            .map(|outcome| outcome.value)
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?;
+                scaled.extend(rendered);
                 &scaled
             } else {
                 samples

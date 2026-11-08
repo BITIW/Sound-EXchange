@@ -11,6 +11,7 @@ pub mod optimized;
 pub mod refinement;
 pub mod windowed;
 
+use rayon::prelude::*;
 use rug::float::{Constant, Round};
 use rug::{Float, Integer};
 use sexplan::{BackendRequirement, ErrorFloor, PrecisionPlan};
@@ -23,7 +24,6 @@ use sha2_software::{Digest, Sha256};
 use std::fmt;
 
 const MAX_NATIVE_COEFFICIENTS: usize = 16_777_216;
-const MAX_BIG_COEFFICIENTS: usize = 16_777_216;
 const MAX_WORKING_PRECISION_BITS: u32 = 1_048_576;
 const MAX_DOLPH_SERIES_TERMS: usize = 16_777_216;
 const MAX_LEAST_SQUARES_WORK: usize = 67_108_864;
@@ -348,6 +348,24 @@ pub struct BigKaiserSpec {
 }
 
 impl BigKaiserSpec {
+    /// Validate representable bank geometry without allocating coefficients.
+    /// Resource quotas belong to the caller, not the bigint designer.
+    pub fn preflight(&self) -> Result<usize, DesignError> {
+        self.validate()?;
+        let phases = usize::try_from(self.core.ratio.up())
+            .map_err(|_| DesignError::PhaseCountTooLarge(self.core.ratio.up()))?;
+        let count = phases
+            .checked_mul(self.core.taps_per_phase)
+            .ok_or(DesignError::CoefficientCountOverflow)?;
+        if count
+            .checked_mul(std::mem::size_of::<BigQ>())
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return Err(DesignError::CoefficientCountOverflow);
+        }
+        Ok(count)
+    }
+
     pub fn from_precision_plan(plan: &PrecisionPlan) -> Result<Self, DesignError> {
         let taps_per_phase = usize::try_from(plan.taps_per_phase)
             .map_err(|_| DesignError::PlannedTapCountTooLarge(plan.taps_per_phase))?;
@@ -1364,20 +1382,92 @@ pub fn design_equiripple(spec: &EquirippleSpec) -> Result<DesignedEquirippleFilt
 /// Design the same normalized Kaiser-windowed sinc bank as [`design_kaiser`],
 /// quantized directly to an arbitrary-width Q2.n table. MPFR is confined to
 /// coefficient construction and measurement; execution data is integer-only.
+struct BigKaiserPhase {
+    coefficients: Vec<BigQ>,
+    dc_correction: Integer,
+    max_abs_error: Float,
+    l1_error: Float,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn design_kaiser_big_phase(
+    spec: &BigKaiserSpec,
+    phase: usize,
+    input_delay_frames: u64,
+    coefficient_format: BigQFormat,
+    cutoff: &Float,
+    beta: &Float,
+    i0_beta: &Float,
+    pi: &Float,
+) -> Result<BigKaiserPhase, DesignError> {
+    let core = &spec.core;
+    let precision = core.working_precision_bits;
+    let mut ideal = Vec::with_capacity(core.taps_per_phase);
+    for tap in 0..core.taps_per_phase {
+        ideal.push(design_tap(
+            core,
+            phase,
+            tap,
+            input_delay_frames,
+            cutoff,
+            beta,
+            i0_beta,
+            pi,
+        )?);
+    }
+    let mut sum = Float::with_val(precision, 0);
+    for coefficient in &ideal {
+        sum += coefficient;
+    }
+    if sum.is_zero() {
+        return Err(DesignError::ZeroPhaseGain(phase));
+    }
+    for coefficient in &mut ideal {
+        *coefficient /= &sum;
+    }
+
+    let mut coefficients = Vec::with_capacity(core.taps_per_phase);
+    let mut raw_sum = Integer::new();
+    for (tap, coefficient) in ideal.iter().enumerate() {
+        let raw = quantize_big(coefficient, spec.coefficient_fractional_bits, phase, tap)?;
+        raw_sum += &raw;
+        coefficients.push(BigQ::from_raw(raw, coefficient_format)?);
+    }
+    let residual = (Integer::from(1) << spec.coefficient_fractional_bits) - raw_sum;
+    let correction_index = coefficients
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, coefficient)| coefficient.raw().clone().abs())
+        .map(|(index, _)| index)
+        .expect("validated non-empty phase");
+    let corrected_raw = Integer::from(coefficients[correction_index].raw() + &residual);
+    coefficients[correction_index] = BigQ::from_raw(corrected_raw, coefficient_format)?;
+
+    let mut max_abs_error = Float::with_val(precision, 0);
+    let mut l1_error = Float::with_val(precision, 0);
+    for (tap, coefficient) in ideal.iter().enumerate() {
+        let mut quantized = Float::with_val(precision, coefficients[tap].raw());
+        quantized >>= spec.coefficient_fractional_bits;
+        quantized -= coefficient;
+        quantized.abs_mut();
+        if quantized > max_abs_error {
+            max_abs_error = quantized.clone();
+        }
+        l1_error += quantized;
+    }
+    Ok(BigKaiserPhase {
+        coefficients,
+        dc_correction: residual.abs(),
+        max_abs_error,
+        l1_error,
+    })
+}
+
 pub fn design_kaiser_big(spec: &BigKaiserSpec) -> Result<DesignedBigFilter, DesignError> {
-    spec.validate()?;
+    let coefficient_count = spec.preflight()?;
     let core = &spec.core;
     let phase_count = usize::try_from(core.ratio.up())
         .map_err(|_| DesignError::PhaseCountTooLarge(core.ratio.up()))?;
-    let coefficient_count = phase_count
-        .checked_mul(core.taps_per_phase)
-        .ok_or(DesignError::CoefficientCountOverflow)?;
-    if coefficient_count > MAX_BIG_COEFFICIENTS {
-        return Err(DesignError::BigCoefficientBudgetExceeded {
-            requested: coefficient_count,
-            maximum: MAX_BIG_COEFFICIENTS,
-        });
-    }
     let precision = core.working_precision_bits;
     let input_delay_frames = u64::try_from((core.taps_per_phase - 1) / 2)
         .map_err(|_| DesignError::CoefficientCountOverflow)?;
@@ -1390,74 +1480,32 @@ pub fn design_kaiser_big(spec: &BigKaiserSpec) -> Result<DesignedBigFilter, Desi
     let mut max_dc_correction_raw = Integer::new();
     let mut max_abs_error = Float::with_val(precision, 0);
     let mut max_phase_l1_error = Float::with_val(precision, 0);
-    let unity_raw = Integer::from(1) << spec.coefficient_fractional_bits;
-
-    for phase in 0..phase_count {
-        let mut ideal = Vec::with_capacity(core.taps_per_phase);
-        for tap in 0..core.taps_per_phase {
-            ideal.push(design_tap(
-                core,
+    let phases = (0..phase_count)
+        .into_par_iter()
+        .map(|phase| {
+            design_kaiser_big_phase(
+                spec,
                 phase,
-                tap,
                 input_delay_frames,
+                coefficient_format,
                 &cutoff,
                 &beta,
                 &i0_beta,
                 &pi,
-            )?);
+            )
+        })
+        .collect::<Vec<_>>();
+    for phase in phases {
+        let phase = phase?;
+        coefficients.extend(phase.coefficients);
+        if phase.dc_correction > max_dc_correction_raw {
+            max_dc_correction_raw = phase.dc_correction;
         }
-
-        let mut sum = Float::with_val(precision, 0);
-        for coefficient in &ideal {
-            sum += coefficient;
+        if phase.max_abs_error > max_abs_error {
+            max_abs_error = phase.max_abs_error;
         }
-        if sum.is_zero() {
-            return Err(DesignError::ZeroPhaseGain(phase));
-        }
-        for coefficient in &mut ideal {
-            *coefficient /= &sum;
-        }
-
-        let phase_start = coefficients.len();
-        let mut raw_sum = Integer::new();
-        for (tap, coefficient) in ideal.iter().enumerate() {
-            let raw = quantize_big(coefficient, spec.coefficient_fractional_bits, phase, tap)?;
-            raw_sum += &raw;
-            coefficients.push(BigQ::from_raw(raw, coefficient_format)?);
-        }
-
-        let residual = &unity_raw - raw_sum;
-        let mut correction_index = phase_start;
-        let mut largest_magnitude = Integer::new();
-        for (offset, coefficient) in coefficients[phase_start..].iter().enumerate() {
-            let mut magnitude = coefficient.raw().clone();
-            magnitude.abs_mut();
-            if magnitude > largest_magnitude {
-                largest_magnitude = magnitude;
-                correction_index = phase_start + offset;
-            }
-        }
-        let corrected_raw = Integer::from(coefficients[correction_index].raw() + &residual);
-        coefficients[correction_index] = BigQ::from_raw(corrected_raw, coefficient_format)?;
-        let mut correction_magnitude = residual;
-        correction_magnitude.abs_mut();
-        if correction_magnitude > max_dc_correction_raw {
-            max_dc_correction_raw = correction_magnitude;
-        }
-
-        let mut phase_l1_error = Float::with_val(precision, 0);
-        for (tap, coefficient) in ideal.iter().enumerate() {
-            let mut quantized = Float::with_val(precision, coefficients[phase_start + tap].raw());
-            quantized >>= spec.coefficient_fractional_bits;
-            quantized -= coefficient;
-            quantized.abs_mut();
-            if quantized > max_abs_error {
-                max_abs_error = quantized.clone();
-            }
-            phase_l1_error += quantized;
-        }
-        if phase_l1_error > max_phase_l1_error {
-            max_phase_l1_error = phase_l1_error;
+        if phase.l1_error > max_phase_l1_error {
+            max_phase_l1_error = phase.l1_error;
         }
     }
 
@@ -1653,9 +1701,7 @@ fn analyze_big_quantized_response_internal(
     grid_points_per_band: u32,
     target: Option<ErrorFloor>,
 ) -> Result<(ResponseAnalysis, Option<ResponseCompliance>), DesignError> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(filter.bank.phase_count());
+    let workers = rayon::current_num_threads().min(filter.bank.phase_count());
     analyze_big_quantized_response_internal_with_workers(
         filter,
         grid_points_per_band,
@@ -3303,6 +3349,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bigint_preflight_accepts_29488160_coefficients_without_allocation() {
+        let mut spec = small_big_spec();
+        spec.core.ratio = RateRatio::from_fraction(160, 147).unwrap();
+        spec.core.taps_per_phase = 184_301;
+        assert_eq!(spec.preflight().unwrap(), 29_488_160);
+        spec.core.ratio = RateRatio::from_fraction(u64::MAX, 1).unwrap();
+        assert!(matches!(
+            spec.preflight(),
+            Err(DesignError::CoefficientCountOverflow)
+        ));
+    }
+
     fn small_windowed_spec(window: WindowFunction) -> WindowedSincSpec {
         WindowedSincSpec {
             ratio: RateRatio::from_fraction(3, 2).unwrap(),
@@ -3539,6 +3598,22 @@ mod tests {
                 sum += coefficient.raw();
             }
             assert_eq!(sum, unity);
+        }
+    }
+
+    #[test]
+    fn bigint_design_is_bit_identical_across_worker_counts() {
+        let spec = small_big_spec();
+        let design = |workers| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| design_kaiser_big(&spec).unwrap())
+        };
+        let single = design(1);
+        for workers in [2, 3, 8, 32] {
+            assert_eq!(design(workers), single);
         }
     }
 

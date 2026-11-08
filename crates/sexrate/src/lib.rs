@@ -5,6 +5,8 @@
 //! exact input coordinate `t * down / up`.
 
 use core::fmt;
+use rayon::prelude::*;
+use rug::Integer;
 use sexq::{
     ArithmeticError, ArithmeticOutcome, BigMac, BigQ, BigQError, BigQFormat, ExactDotBackend,
     ExactDotError, MacQ125, OverflowPolicy, Q1_63, Q2_62, RoundingMode, WideQ63,
@@ -20,6 +22,50 @@ pub use arbitrary::{BigFirSpec, CausalResamplerBig, InterleavedResamplerBig, Pol
 pub use frequency::{ParseRateError, SampleRate};
 pub use sample::ResamplerSample;
 use timeline::Timeline;
+
+const PARALLEL_BIG_TAP_THRESHOLD: usize = 2_048;
+
+fn parallel_big_dot_i64(samples: &[Q1_63], coefficients: &[BigQ]) -> Integer {
+    if samples.len() < PARALLEL_BIG_TAP_THRESHOLD || rayon::current_num_threads() == 1 {
+        return samples.iter().zip(coefficients).fold(
+            Integer::new(),
+            |mut sum, (sample, coefficient)| {
+                sum += Integer::from(sample.raw()) * coefficient.raw();
+                sum
+            },
+        );
+    }
+    samples
+        .par_iter()
+        .zip(coefficients.par_iter())
+        .with_min_len(PARALLEL_BIG_TAP_THRESHOLD / 4)
+        .map(|(sample, coefficient)| Integer::from(sample.raw()) * coefficient.raw())
+        .reduce(Integer::new, |mut left, right| {
+            left += right;
+            left
+        })
+}
+
+fn parallel_big_dot_i128(samples: &[WideQ63], coefficients: &[BigQ]) -> Integer {
+    if samples.len() < PARALLEL_BIG_TAP_THRESHOLD || rayon::current_num_threads() == 1 {
+        return samples.iter().zip(coefficients).fold(
+            Integer::new(),
+            |mut sum, (sample, coefficient)| {
+                sum += Integer::from(sample.raw()) * coefficient.raw();
+                sum
+            },
+        );
+    }
+    samples
+        .par_iter()
+        .zip(coefficients.par_iter())
+        .with_min_len(PARALLEL_BIG_TAP_THRESHOLD / 4)
+        .map(|(sample, coefficient)| Integer::from(sample.raw()) * coefficient.raw())
+        .reduce(Integer::new, |mut left, right| {
+            left += right;
+            left
+        })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RateError {
@@ -703,9 +749,7 @@ impl PolyphaseFirBigQ63 {
             self.coefficient_format,
             Some(bits),
         )?;
-        for (&sample, coefficient) in samples.iter().zip(self.phase(phase)?) {
-            mac.accumulate_wide(sample, coefficient)?;
-        }
+        mac.accumulate_raw_product(parallel_big_dot_i128(samples, self.phase(phase)?))?;
         Ok(mac.finish_wide(rounding)?)
     }
 
@@ -737,15 +781,33 @@ impl PolyphaseFirBigQ63 {
         }
         let sample_format = BigQFormat::new(1, Q1_63::FRACTIONAL_BITS)?;
         BigMac::new(sample_format, coefficient_format, Some(accumulator_bits))?;
+        let requirements = coefficients
+            .par_chunks_exact(taps_per_phase)
+            .map(|phase_coefficients| {
+                Ok::<_, BigQError>((
+                    BigMac::exact_requirements_for(
+                        sample_format,
+                        coefficient_format,
+                        phase_coefficients,
+                    )?,
+                    BigMac::exact_requirements_for(
+                        BigQFormat::new(65, 63)?,
+                        coefficient_format,
+                        phase_coefficients,
+                    )?,
+                    BigMac::requirements_for(
+                        sample_format,
+                        coefficient_format,
+                        phase_coefficients,
+                    )?,
+                ))
+            })
+            .collect::<Vec<_>>();
         let mut required_accumulator_bits = 0;
         let mut minimum_accumulator_bits = 0;
         let mut minimum_wide_accumulator_bits = 0;
-        for (phase, phase_coefficients) in coefficients.chunks_exact(taps_per_phase).enumerate() {
-            let requirements = BigMac::exact_requirements_for(
-                sample_format,
-                coefficient_format,
-                phase_coefficients,
-            )?;
+        for (phase, requirements) in requirements.into_iter().enumerate() {
+            let (requirements, wide_requirements, legacy_requirements) = requirements?;
             if !requirements.fits_signed_bits(accumulator_bits) {
                 return Err(PolyphaseError::BigAccumulatorTooNarrow {
                     phase,
@@ -754,18 +816,10 @@ impl PolyphaseFirBigQ63 {
                 });
             }
             minimum_accumulator_bits = minimum_accumulator_bits.max(requirements.signed_bits);
-            minimum_wide_accumulator_bits = minimum_wide_accumulator_bits.max(
-                BigMac::exact_requirements_for(
-                    BigQFormat::new(65, 63)?,
-                    coefficient_format,
-                    phase_coefficients,
-                )?
-                .signed_bits,
-            );
-            required_accumulator_bits = required_accumulator_bits.max(
-                BigMac::requirements_for(sample_format, coefficient_format, phase_coefficients)?
-                    .signed_bits,
-            );
+            minimum_wide_accumulator_bits =
+                minimum_wide_accumulator_bits.max(wide_requirements.signed_bits);
+            required_accumulator_bits =
+                required_accumulator_bits.max(legacy_requirements.signed_bits);
         }
         Ok(Self {
             phase_count,
@@ -905,10 +959,7 @@ impl PolyphaseFirBigQ63 {
             self.coefficient_format,
             Some(self.accumulator_bits),
         )?;
-        for (&sample, coefficient) in samples.iter().zip(self.phase(phase)?) {
-            let sample = BigQ::from_i64(sample.raw(), sample_format)?;
-            accumulator.accumulate(&sample, coefficient)?;
-        }
+        accumulator.accumulate_raw_product(parallel_big_dot_i64(samples, self.phase(phase)?))?;
         Ok(accumulator)
     }
 }
@@ -1308,10 +1359,15 @@ impl<S: ResamplerSample> InterleavedResampler<S> {
         }
 
         let mut channel_outputs = (0..channels).map(|_| Vec::new()).collect::<Vec<_>>();
-        for channel in 0..channels {
-            if let Err(error) = self.streams[channel]
-                .push_into(&channel_inputs[channel], &mut channel_outputs[channel])
-            {
+        let results = self
+            .streams
+            .par_iter_mut()
+            .zip(channel_inputs.par_iter())
+            .zip(channel_outputs.par_iter_mut())
+            .map(|((stream, input), output)| stream.push_into(input, output))
+            .collect::<Vec<_>>();
+        for result in results {
+            if let Err(error) = result {
                 self.poisoned = true;
                 return Err(error);
             }
@@ -1345,12 +1401,15 @@ impl<S: ResamplerSample> InterleavedResampler<S> {
             }
         }
         let mut channel_outputs = (0..channels).map(|_| Vec::new()).collect::<Vec<_>>();
-        for channel in 0..channels {
-            if let Err(error) = self.streams[channel].push_finite_into(
-                &channel_inputs[channel],
-                policy,
-                &mut channel_outputs[channel],
-            ) {
+        let results = self
+            .streams
+            .par_iter_mut()
+            .zip(channel_inputs.par_iter())
+            .zip(channel_outputs.par_iter_mut())
+            .map(|((stream, input), output)| stream.push_finite_into(input, policy, output))
+            .collect::<Vec<_>>();
+        for result in results {
+            if let Err(error) = result {
                 self.poisoned = true;
                 return Err(error);
             }
@@ -1366,14 +1425,22 @@ impl<S: ResamplerSample> InterleavedResampler<S> {
         if self.poisoned {
             return Err(StreamError::Poisoned);
         }
-        let mut channel_outputs = (0..usize::from(self.channels))
-            .map(|_| Vec::new())
+        let results = self
+            .streams
+            .into_par_iter()
+            .map(|stream| {
+                let mut output = Vec::new();
+                stream
+                    .finish_exact_frames(target_output_frames, &mut output)
+                    .map(|stats| (output, stats))
+            })
             .collect::<Vec<_>>();
-        let mut channel_stats = Vec::with_capacity(usize::from(self.channels));
-        for (channel, stream) in self.streams.into_iter().enumerate() {
-            channel_stats.push(
-                stream.finish_exact_frames(target_output_frames, &mut channel_outputs[channel])?,
-            );
+        let mut channel_outputs = Vec::with_capacity(results.len());
+        let mut channel_stats = Vec::with_capacity(results.len());
+        for result in results {
+            let (output, stats) = result?;
+            channel_outputs.push(output);
+            channel_stats.push(stats);
         }
         append_interleaved(&channel_outputs, output)?;
 
@@ -1420,10 +1487,15 @@ impl<S: ResamplerSample> InterleavedResampler<S> {
             }
         }
         let mut channel_outputs = (0..channels).map(|_| Vec::new()).collect::<Vec<_>>();
-        for channel in 0..channels {
-            if let Err(error) = self.streams[channel]
-                .push_wide_into(&channel_inputs[channel], &mut channel_outputs[channel])
-            {
+        let results = self
+            .streams
+            .par_iter_mut()
+            .zip(channel_inputs.par_iter())
+            .zip(channel_outputs.par_iter_mut())
+            .map(|((stream, input), output)| stream.push_wide_into(input, output))
+            .collect::<Vec<_>>();
+        for result in results {
+            if let Err(error) = result {
                 self.poisoned = true;
                 return Err(error);
             }
@@ -1457,12 +1529,15 @@ impl<S: ResamplerSample> InterleavedResampler<S> {
             }
         }
         let mut channel_outputs = (0..channels).map(|_| Vec::new()).collect::<Vec<_>>();
-        for channel in 0..channels {
-            if let Err(error) = self.streams[channel].push_finite_wide_into(
-                &channel_inputs[channel],
-                policy,
-                &mut channel_outputs[channel],
-            ) {
+        let results = self
+            .streams
+            .par_iter_mut()
+            .zip(channel_inputs.par_iter())
+            .zip(channel_outputs.par_iter_mut())
+            .map(|((stream, input), output)| stream.push_finite_wide_into(input, policy, output))
+            .collect::<Vec<_>>();
+        for result in results {
+            if let Err(error) = result {
                 self.poisoned = true;
                 return Err(error);
             }
@@ -1478,17 +1553,22 @@ impl<S: ResamplerSample> InterleavedResampler<S> {
         if self.poisoned {
             return Err(StreamError::Poisoned);
         }
-        let mut channel_outputs = (0..usize::from(self.channels))
-            .map(|_| Vec::new())
+        let results = self
+            .streams
+            .into_par_iter()
+            .map(|stream| {
+                let mut output = Vec::new();
+                stream
+                    .finish_wide_exact_frames(target_output_frames, &mut output)
+                    .map(|stats| (output, stats))
+            })
             .collect::<Vec<_>>();
-        let mut channel_stats = Vec::with_capacity(usize::from(self.channels));
-        for (channel, stream) in self.streams.into_iter().enumerate() {
-            channel_stats.push(
-                stream.finish_wide_exact_frames(
-                    target_output_frames,
-                    &mut channel_outputs[channel],
-                )?,
-            );
+        let mut channel_outputs = Vec::with_capacity(results.len());
+        let mut channel_stats = Vec::with_capacity(results.len());
+        for result in results {
+            let (output, stats) = result?;
+            channel_outputs.push(output);
+            channel_stats.push(stats);
         }
         append_interleaved(&channel_outputs, output)?;
         let first = channel_stats[0];

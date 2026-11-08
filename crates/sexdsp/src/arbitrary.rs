@@ -3,6 +3,7 @@
 //! PCM clipping and precision changes are explicit downstream boundaries.
 
 use crate::{DspError, StageStats};
+use rayon::prelude::*;
 use sexq::{BigMac, BigQ, BigQError, BigQFormat, OverflowPolicy, RoundingMode};
 use std::collections::VecDeque;
 use std::fmt;
@@ -240,14 +241,26 @@ impl BigStage {
             .map_err(|_| DspError::AllocationFailed)?;
         match &mut self.kind {
             Kind::Gain(row) => {
-                for sample in input {
-                    output.push(row.evaluate([sample], self.rounding)?);
+                let rendered = input
+                    .par_iter()
+                    .map(|sample| row.evaluate([sample], self.rounding))
+                    .collect::<Vec<_>>();
+                for sample in rendered {
+                    output.push(sample?);
                 }
             }
             Kind::Mix { rows } => {
-                for frame in input.chunks_exact(usize::from(self.input_channels)) {
-                    for row in rows.iter() {
-                        output.push(row.evaluate(frame.iter(), self.rounding)?);
+                let rendered = input
+                    .par_chunks_exact(usize::from(self.input_channels))
+                    .map(|frame| {
+                        rows.iter()
+                            .map(|row| row.evaluate(frame.iter(), self.rounding))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Vec<_>>();
+                for frame in rendered {
+                    for sample in frame? {
+                        output.push(sample);
                     }
                 }
             }
@@ -256,15 +269,30 @@ impl BigStage {
                 previous_input,
                 previous_output,
             } => {
-                for frame in input.chunks_exact(usize::from(self.input_channels)) {
-                    for (channel, sample) in frame.iter().enumerate() {
-                        let value = row.evaluate(
-                            [sample, &previous_input[channel], &previous_output[channel]],
-                            self.rounding,
-                        )?;
-                        previous_input[channel] = sample.clone();
-                        previous_output[channel] = value.clone();
-                        output.push(value);
+                let channels = usize::from(self.input_channels);
+                let rendered = previous_input
+                    .par_iter_mut()
+                    .zip(previous_output.par_iter_mut())
+                    .enumerate()
+                    .map(|(channel, (previous_input, previous_output))| {
+                        let mut rendered = Vec::with_capacity(frames);
+                        for frame in input.chunks_exact(channels) {
+                            let sample = &frame[channel];
+                            let value = row.evaluate(
+                                [sample, &*previous_input, &*previous_output],
+                                self.rounding,
+                            )?;
+                            previous_input.clone_from(sample);
+                            previous_output.clone_from(&value);
+                            rendered.push(value);
+                        }
+                        Ok::<_, BigDspError>(rendered)
+                    })
+                    .collect::<Vec<_>>();
+                let rendered = rendered.into_iter().collect::<Result<Vec<_>, _>>()?;
+                for frame in 0..frames {
+                    for channel in &rendered {
+                        output.push(channel[frame].clone());
                     }
                 }
             }
@@ -274,11 +302,24 @@ impl BigStage {
                 saw_input,
             } => {
                 *saw_input |= !input.is_empty();
-                for frame in input.chunks_exact(usize::from(self.input_channels)) {
-                    for (channel, sample) in frame.iter().enumerate() {
-                        history[channel].push_front(sample.clone());
-                        history[channel].truncate(row.coefficients.len());
-                        output.push(row.evaluate(history[channel].iter(), self.rounding)?);
+                let channels = usize::from(self.input_channels);
+                let rendered = history
+                    .par_iter_mut()
+                    .enumerate()
+                    .map(|(channel, history)| {
+                        let mut rendered = Vec::with_capacity(frames);
+                        for frame in input.chunks_exact(channels) {
+                            history.push_front(frame[channel].clone());
+                            history.truncate(row.coefficients.len());
+                            rendered.push(row.evaluate(history.iter(), self.rounding)?);
+                        }
+                        Ok::<_, BigDspError>(rendered)
+                    })
+                    .collect::<Vec<_>>();
+                let rendered = rendered.into_iter().collect::<Result<Vec<_>, _>>()?;
+                for frame in 0..frames {
+                    for channel in &rendered {
+                        output.push(channel[frame].clone());
                     }
                 }
             }

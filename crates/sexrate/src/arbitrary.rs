@@ -5,8 +5,56 @@ use super::{
     FrameCountPolicy, InterleavedStreamStats, PolyphaseError, PolyphaseFirBigQ63, PolyphaseFirQ63,
     RateRatio, StreamError, StreamStats, Timeline, append_interleaved,
 };
+use rayon::prelude::*;
+use rug::Integer;
 use sexq::{ArithmeticOutcome, BigMac, BigQ, BigQError, BigQFormat, OverflowPolicy, RoundingMode};
 use std::sync::Arc;
+
+const PARALLEL_TAP_THRESHOLD: usize = 2_048;
+
+fn sequential_sum_products<'a>(
+    samples: impl IntoIterator<Item = &'a BigQ>,
+    coefficients: &[BigQ],
+) -> Integer {
+    samples
+        .into_iter()
+        .zip(coefficients)
+        .fold(Integer::new(), |mut sum, (sample, coefficient)| {
+            sum += Integer::from(sample.raw() * coefficient.raw());
+            sum
+        })
+}
+
+fn sum_products(samples: &[BigQ], coefficients: &[BigQ]) -> Integer {
+    if samples.len() < PARALLEL_TAP_THRESHOLD || rayon::current_num_threads() == 1 {
+        return sequential_sum_products(samples, coefficients);
+    }
+    samples
+        .par_iter()
+        .zip(coefficients.par_iter())
+        .with_min_len(PARALLEL_TAP_THRESHOLD / 4)
+        .map(|(sample, coefficient)| Integer::from(sample.raw() * coefficient.raw()))
+        .reduce(Integer::new, |mut left, right| {
+            left += right;
+            left
+        })
+}
+
+fn sum_shared_products(samples: &[Arc<BigQ>], coefficients: &[BigQ]) -> Integer {
+    if samples.len() < PARALLEL_TAP_THRESHOLD || rayon::current_num_threads() == 1 {
+        return sequential_sum_products(samples.iter().map(Arc::as_ref), coefficients);
+    }
+    samples
+        .par_iter()
+        .map(Arc::as_ref)
+        .zip(coefficients.par_iter())
+        .with_min_len(PARALLEL_TAP_THRESHOLD / 4)
+        .map(|(sample, coefficient)| Integer::from(sample.raw() * coefficient.raw()))
+        .reduce(Integer::new, |mut left, right| {
+            left += right;
+            left
+        })
+}
 
 #[cfg(test)]
 mod tests;
@@ -106,13 +154,15 @@ impl PolyphaseFirBig {
             spec.coefficient_format,
             spec.accumulator_bits,
         )?;
+        let requirements = coefficients
+            .par_chunks_exact(spec.taps_per_phase)
+            .map(|phase| {
+                BigMac::exact_requirements_for(spec.input_format, spec.coefficient_format, phase)
+            })
+            .collect::<Vec<_>>();
         let mut required_accumulator_bits = 1;
-        for (phase, coefficients) in coefficients.chunks_exact(spec.taps_per_phase).enumerate() {
-            let requirements = BigMac::exact_requirements_for(
-                spec.input_format,
-                spec.coefficient_format,
-                coefficients,
-            )?;
+        for (phase, requirements) in requirements.into_iter().enumerate() {
+            let requirements = requirements?;
             if let Some(bits) = spec.accumulator_bits
                 && bits < requirements.signed_bits
             {
@@ -180,14 +230,37 @@ impl PolyphaseFirBig {
                 actual: samples.len(),
             });
         }
+        self.validate_samples(samples)?;
+        let coefficients = self.phase(phase)?;
         let mut mac = BigMac::new(
             self.spec.input_format,
             self.spec.coefficient_format,
             Some(self.accumulator_bits),
         )?;
-        for (sample, coefficient) in samples.iter().zip(self.phase(phase)?) {
-            mac.accumulate(sample, coefficient)?;
+        mac.accumulate_raw_product(sum_products(samples, coefficients))?;
+        Ok(mac.finish(self.spec.output_format, rounding, overflow)?)
+    }
+
+    fn convolve_shared(
+        &self,
+        phase: u64,
+        samples: &[Arc<BigQ>],
+        rounding: RoundingMode,
+        overflow: OverflowPolicy,
+    ) -> Result<ArithmeticOutcome<BigQ>, PolyphaseError> {
+        if samples.len() != self.spec.taps_per_phase {
+            return Err(PolyphaseError::SampleCount {
+                expected: self.spec.taps_per_phase,
+                actual: samples.len(),
+            });
         }
+        let coefficients = self.phase(phase)?;
+        let mut mac = BigMac::new(
+            self.spec.input_format,
+            self.spec.coefficient_format,
+            Some(self.accumulator_bits),
+        )?;
+        mac.accumulate_raw_product(sum_shared_products(samples, coefficients))?;
         Ok(mac.finish(self.spec.output_format, rounding, overflow)?)
     }
 
@@ -208,7 +281,7 @@ impl PolyphaseFirBig {
 /// The same finite/causal schedule as the native resampler, with owned BigQ history.
 #[derive(Debug)]
 pub struct CausalResamplerBig {
-    timeline: Timeline<BigQ>,
+    timeline: Timeline<Arc<BigQ>>,
     bank: Arc<PolyphaseFirBig>,
     rounding: RoundingMode,
     overflow: OverflowPolicy,
@@ -232,7 +305,7 @@ impl CausalResamplerBig {
             ratio,
             input_delay,
             bank.taps_per_phase(),
-            BigQ::zero(bank.spec.input_format),
+            Arc::new(BigQ::zero(bank.spec.input_format)),
         )?;
         Ok(Self {
             timeline,
@@ -273,10 +346,12 @@ impl CausalResamplerBig {
             self.timeline.poison();
             return Err(error.into());
         }
-        self.timeline.push(input, policy, output, |phase, samples| {
-            self.bank
-                .convolve(phase, samples, self.rounding, self.overflow)
-        })
+        let input = input.iter().cloned().map(Arc::new).collect::<Vec<_>>();
+        self.timeline
+            .push(&input, policy, output, |phase, samples| {
+                self.bank
+                    .convolve_shared(phase, samples, self.rounding, self.overflow)
+            })
     }
 
     pub fn finish_into(self, output: &mut Vec<BigQ>) -> Result<StreamStats, StreamError> {
@@ -303,7 +378,7 @@ impl CausalResamplerBig {
             overflow,
         } = self;
         timeline.finish(target, output, |phase, samples| {
-            bank.convolve(phase, samples, rounding, overflow)
+            bank.convolve_shared(phase, samples, rounding, overflow)
         })
     }
 }
@@ -399,8 +474,15 @@ impl InterleavedResamplerBig {
                 }
             }
             let mut outputs = vec![Vec::new(); channels];
-            for channel in 0..channels {
-                self.streams[channel].push(&inputs[channel], policy, &mut outputs[channel])?;
+            let results = self
+                .streams
+                .par_iter_mut()
+                .zip(inputs.par_iter())
+                .zip(outputs.par_iter_mut())
+                .map(|((stream, input), output)| stream.push(input, policy, output))
+                .collect::<Vec<_>>();
+            for result in results {
+                result?;
             }
             append_interleaved(&outputs, output)
         })();
@@ -433,10 +515,22 @@ impl InterleavedResamplerBig {
         if self.poisoned {
             return Err(StreamError::Poisoned);
         }
-        let mut outputs = vec![Vec::new(); usize::from(self.channels)];
-        let mut stats = Vec::new();
-        for (channel, stream) in self.streams.into_iter().enumerate() {
-            stats.push(stream.finish(target, &mut outputs[channel])?);
+        let results = self
+            .streams
+            .into_par_iter()
+            .map(|stream| {
+                let mut output = Vec::new();
+                stream
+                    .finish(target, &mut output)
+                    .map(|stats| (output, stats))
+            })
+            .collect::<Vec<_>>();
+        let mut outputs = Vec::with_capacity(results.len());
+        let mut stats = Vec::with_capacity(results.len());
+        for result in results {
+            let (output, channel_stats) = result?;
+            outputs.push(output);
+            stats.push(channel_stats);
         }
         let first = stats[0];
         if stats

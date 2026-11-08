@@ -1,6 +1,6 @@
 [package]
 name = "sex"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 default-run = "sex"
 
@@ -31,6 +31,7 @@ sexplan = { path = "crates/sexplan" }
 sexq = { path = "crates/sexq" }
 sexrate = { path = "crates/sexrate" }
 rug = { version = "=1.30.0", default-features = false, features = ["integer", "float", "std"] }
+rayon = "=1.12.0"
 gmp-mpfr-sys = { version = "=1.7.1", default-features = false, optional = true }
 
 [target.'cfg(target_endian = "little")'.dependencies]

@@ -244,10 +244,15 @@ impl Spec {
         let count = capped(
             "coefficients",
             l.checked_mul(t).ok_or(Error::WorkOverflow)?,
-            limits.max_coefficients.min(MAX_BIG_COEFFICIENTS as u64),
+            limits.max_coefficients,
         )?;
-        // Once L*T is capped at 2^24, every following term fits u128 except
-        // explicit iteration/grid factors; those are checked as well.
+        // Protect estimates against arithmetic overflow without an arbitrary
+        // coefficient quota. Counts admitted by ordinary limits are unchanged.
+        u128::from(count)
+            .checked_add(4)
+            .and_then(|n| n.checked_pow(3))
+            .and_then(|n| n.checked_mul(64))
+            .ok_or(Error::WorkOverflow)?;
         let (grid, dim, prototype, extrema_limit, terms, slots, bookkeeping) = match &self.method {
             Method::GlobalLeastSquares(s) => {
                 let n = (t - 1) * l + 1;

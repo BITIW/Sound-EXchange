@@ -89,7 +89,7 @@ pub fn design_kaiser_big_cached(
     directory: &Path,
     spec: &BigKaiserSpec,
 ) -> Result<(DesignedBigFilter, CacheStatus), CacheError> {
-    spec.validate()?;
+    spec.preflight()?;
     let key = big_request_identity(spec);
     let path = cache_path(directory, "big", &key);
     if path.try_exists()? {
@@ -948,11 +948,12 @@ mod tests {
             attenuation_db: 600,
         };
         expensive.core.taps_per_phase = 66867;
+        // Check large-bank admission without constructing the expensive series.
+        assert!(expensive.preflight().is_ok());
+        expensive.core.taps_per_phase += 1;
         assert!(matches!(
             design_windowed_big_cached(&directory.0, &expensive),
-            Err(CacheError::Design(
-                DesignError::DolphSeriesBudgetExceeded { .. }
-            ))
+            Err(CacheError::Design(DesignError::EvenTapCount(_)))
         ));
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
     }

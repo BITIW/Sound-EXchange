@@ -7,6 +7,7 @@ use crate::{
     DitherConfig, DitherMode, DitherQuantizer, DitherStats, DspError, SplitMix64,
     noise_shaper_coefficients,
 };
+use rayon::prelude::*;
 use rug::Integer;
 use sexq::{BigQ, BigQError, BigQFormat, RoundingMode, quantize_big_raw_to_signed_pcm};
 
@@ -231,19 +232,34 @@ impl BigInterleavedDither {
                 .into());
             }
             let mut candidate = self.quantizers.clone();
-            let mut rendered = Vec::new();
-            rendered
+            let channels = usize::from(self.channels);
+            let frames = input.len() / channels;
+            let rendered = candidate
+                .par_iter_mut()
+                .enumerate()
+                .map(|(channel, quantizer)| {
+                    let mut rendered = Vec::with_capacity(frames);
+                    for frame in input.chunks_exact(channels) {
+                        rendered.push(quantizer.quantize(&frame[channel])?);
+                    }
+                    Ok::<_, BigDspError>(rendered)
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut interleaved = Vec::new();
+            interleaved
                 .try_reserve(input.len())
                 .map_err(|_| DspError::AllocationFailed)?;
-            for frame in input.chunks_exact(usize::from(self.channels)) {
-                for (channel, sample) in frame.iter().enumerate() {
-                    rendered.push(candidate[channel].quantize(sample)?);
+            for frame in 0..frames {
+                for channel in &rendered {
+                    interleaved.push(channel[frame]);
                 }
             }
             output
-                .try_reserve(rendered.len())
+                .try_reserve(interleaved.len())
                 .map_err(|_| DspError::AllocationFailed)?;
-            output.extend(rendered);
+            output.extend(interleaved);
             self.quantizers = candidate;
             Ok(())
         })();

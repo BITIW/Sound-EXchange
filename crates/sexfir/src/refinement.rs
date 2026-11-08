@@ -48,6 +48,9 @@ impl Designer {
         }
     }
     pub fn preflight(self, plan: &PrecisionPlan) -> Result<(), crate::DesignError> {
+        if self == Self::Kaiser && plan.coefficient_fractional_bits > 62 {
+            crate::BigKaiserSpec::from_precision_plan(plan)?.preflight()?;
+        }
         if let Some(window) = self.window(plan) {
             crate::windowed::Spec::from_precision_plan(plan, window)?.preflight()?;
         }
@@ -538,7 +541,6 @@ pub fn qualify<T>(
     let result = (|| -> Result<(PrecisionPlan, T), String> {
         if request.grid < 2
             || request.limits.max_attempts == 0
-            || request.limits.max_attempts > 128
             || request.limits.max_total_coefficients == 0
             || request.limits.max_response_terms == 0
             || request.limits.max_precision_bits == 0

@@ -577,6 +577,31 @@ impl BigMac {
         result
     }
 
+    /// Add an already widened exact product or exact partial dot product.
+    ///
+    /// This is the parallel-reduction entry point: workers may multiply and
+    /// sum disjoint tap ranges, then merge their integer partials here. There
+    /// is still no intermediate rounding. A bank admitted by the full-range
+    /// FIR proof also admits every subset sum, so checking each merged partial
+    /// preserves the bounded-accumulator contract.
+    pub fn accumulate_raw_product(&mut self, product: Integer) -> Result<(), BigQError> {
+        if self.poisoned {
+            return Err(BigQError::PoisonedAccumulator);
+        }
+        self.raw += product;
+        if let Some(bits) = self.accumulator_bits {
+            let (minimum, maximum) = self
+                .accumulator_range
+                .as_ref()
+                .expect("bounded MAC has a range");
+            if &self.raw < minimum || &self.raw > maximum {
+                self.poisoned = true;
+                return Err(BigQError::AccumulatorOverflow { bits });
+            }
+        }
+        Ok(())
+    }
+
     /// Losslessly import a Q65.63 sample before the exact extended product.
     pub fn accumulate_wide(
         &mut self,

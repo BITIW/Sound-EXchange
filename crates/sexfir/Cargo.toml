@@ -1,6 +1,6 @@
 [package]
 name = "sexfir"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "High-precision quantization-aware FIR design for SeX"
 
@@ -12,6 +12,7 @@ rug = { version = "=1.30.0", default-features = false, features = ["float", "int
 sexplan = { path = "../sexplan" }
 sexq = { path = "../sexq", default-features = false, features = ["bigint"] }
 sexrate = { path = "../sexrate" }
+rayon = "=1.12.0"
 
 [target.'cfg(target_endian = "little")'.dependencies]
 sha2 = "=0.11.0"

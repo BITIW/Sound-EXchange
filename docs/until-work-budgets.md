@@ -1,4 +1,31 @@
-# Until-40k default quality-work budgets
+# Until-40k resource policy
+
+Until-40k now has no implicit coefficient, cumulative response-work,
+optimized-designer work/storage, or refinement-attempt quota. Unset counters use
+their full `u64`/`u32` ranges. The former four-initial-bank budget and the bigint
+designer's 16,777,216-coefficient ceiling have been removed. A bank containing
+29,488,160 coefficients is accepted by preflight without allocating it.
+
+Explicit `--refinement-*` and `--designer-*` values still win independently,
+regardless of flag order. Remaining budgets during certificate redesign are
+not replenished. Ordinary presets retain their CLI defaults. Bigint library
+designers no longer impose an additional coefficient ceiling; library callers
+control resource policy. The arbitrary-width window designer also no longer
+imposes a Dolph series-work quota. Native reference-design limits are unchanged.
+
+Checked size/work arithmetic, addressable allocation sizes, valid Q formats,
+the current 1,048,576-bit representation boundary, and mathematical convergence
+checks remain enforced. Optional certificates and harmonic analysis retain
+their own controls. No quality target or acceptance gate is weakened.
+
+`sex plan` reports initial coefficient count, response terms, precision and
+effective limits without allocating a bank. Tests cover the reported geometry,
+size overflow, unrestricted defaults, explicit limits, option ordering, and
+unchanged ordinary-preset defaults.
+
+## Historical policy (superseded)
+
+The following records the previous bounded policy, not current defaults.
 
 The CLI resolves cumulative response-refinement limits from the **initial
 execution plan**, before designing or loading coefficients. The generic

@@ -21,34 +21,19 @@ impl From<sexfir::refinement::Limits> for RefinementBudget {
     }
 }
 impl RefinementBudget {
-    /// Resolve once against the initial execution geometry, not each retry.
-    /// Four initial-bank equivalents reserve bounded feedback work, not four
-    /// guaranteed candidates: refined banks can be larger than the initial one.
+    /// Resolve once; Until-40k has no implicit work/search quota.
     pub fn resolve(
         self,
         initial: &PrecisionPlan,
-        grid: u32,
+        _grid: u32,
     ) -> Result<sexfir::refinement::Limits, String> {
         let mut defaults = sexfir::refinement::Limits::default();
         if initial.preset == sexplan::QualityPreset::Until40k {
-            if self.max_total_coefficients.is_none() {
-                defaults.max_total_coefficients = defaults.max_total_coefficients.max(
-                    initial
-                        .coefficient_count
-                        .checked_mul(4)
-                        .and_then(|v| u64::try_from(v).ok())
-                        .ok_or("Until-40k default coefficient work budget overflow")?,
-                );
-            }
-            if self.max_response_terms.is_none() {
-                defaults.max_response_terms = defaults.max_response_terms.max(
-                    initial
-                        .coefficient_count
-                        .checked_mul(8 * u128::from(grid))
-                        .and_then(|v| u64::try_from(v).ok())
-                        .ok_or("Until-40k default response work budget overflow")?,
-                );
-            }
+            defaults.max_total_coefficients = u64::MAX;
+            defaults.max_response_terms = u64::MAX;
+            defaults.max_attempts = u32::MAX;
+            // Matches the arithmetic/designer representation boundary.
+            defaults.max_precision_bits = 1_048_576;
         }
         Ok(sexfir::refinement::Limits {
             max_attempts: self.max_attempts.unwrap_or(defaults.max_attempts),
@@ -253,16 +238,17 @@ mod budget_tests {
     }
 
     #[test]
-    fn until_common_ratio_reserves_four_initial_bank_equivalents() {
+    fn until_has_no_implicit_work_or_search_quota() {
         let plan = initial(QualityPreset::Until40k);
         assert_eq!(plan.coefficient_count, 10_698_720);
         let limits = RefinementBudget::default().resolve(&plan, 65).unwrap();
         assert_eq!(
             limits,
             Limits {
-                max_total_coefficients: 42_794_880,
-                max_response_terms: 5_563_334_400,
-                ..Limits::default()
+                max_total_coefficients: u64::MAX,
+                max_response_terms: u64::MAX,
+                max_attempts: u32::MAX,
+                max_precision_bits: 1_048_576,
             }
         );
         assert_eq!(
@@ -270,7 +256,7 @@ mod budget_tests {
                 .resolve(&plan, 129)
                 .unwrap()
                 .max_response_terms,
-            42_794_880 * 258
+            u64::MAX
         );
     }
 
@@ -306,7 +292,7 @@ mod budget_tests {
         assert_eq!(limits.max_attempts, 1);
         assert_eq!(limits.max_total_coefficients, 7);
         assert_eq!(limits.max_precision_bits, 512);
-        assert_eq!(limits.max_response_terms, 5_563_334_400);
+        assert_eq!(limits.max_response_terms, u64::MAX);
         let limits = RefinementBudget {
             max_response_terms: Some(9),
             ..RefinementBudget::default()
@@ -314,7 +300,7 @@ mod budget_tests {
         .resolve(&plan, 65)
         .unwrap();
         assert_eq!(limits.max_response_terms, 9);
-        assert_eq!(limits.max_total_coefficients, 42_794_880);
+        assert_eq!(limits.max_total_coefficients, u64::MAX);
     }
 
     #[test]
@@ -332,17 +318,25 @@ mod budget_tests {
     }
 
     #[test]
-    fn automatic_budget_overflow_fails_closed_but_explicit_limits_are_not_replaced() {
+    fn unlimited_defaults_do_not_multiply_geometry_and_explicit_limits_are_preserved() {
         let mut plan = initial(QualityPreset::Until40k);
         plan.coefficient_count = u128::MAX;
-        assert!(RefinementBudget::default().resolve(&plan, 65).is_err());
-        assert!(
+        assert_eq!(
+            RefinementBudget::default()
+                .resolve(&plan, 65)
+                .unwrap()
+                .max_total_coefficients,
+            u64::MAX
+        );
+        assert_eq!(
             RefinementBudget {
                 max_total_coefficients: Some(1),
                 ..RefinementBudget::default()
             }
             .resolve(&plan, 65)
-            .is_err()
+            .unwrap()
+            .max_total_coefficients,
+            1
         );
         let limits = Limits::default();
         assert_eq!(
@@ -353,7 +347,9 @@ mod budget_tests {
 
     #[test]
     fn real_refiner_admits_initial_until_geometry_without_allocating_the_bank() {
-        let plan = initial(QualityPreset::Until40k);
+        let mut plan = initial(QualityPreset::Until40k);
+        plan.taps_per_phase = 184_301;
+        plan.coefficient_count = 29_488_160;
         let resolved = RefinementBudget::default().resolve(&plan, 65).unwrap();
         for (limits, should_materialize) in [
             (resolved, true),

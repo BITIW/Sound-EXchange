@@ -115,7 +115,7 @@ OPTIONS:
     --refinement-attempts N        Maximum checked candidates (default 8, maximum 128)
     --refinement-coefficients N    Cumulative coefficient budget (normally 4000000)
     --refinement-terms N           Cumulative response-term budget (normally 200000000)
-                                  Until-40k defaults reserve 4 initial-bank equivalents;
+                                  Until-40k has no implicit work/search quotas;
                                   explicit budgets remain hard limits (see sex plan)
     --refinement-precision-limit N Maximum MPFR width (default 16384)
 
@@ -721,7 +721,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             gates: gate_args.finish()?,
             design_certificate: design_certificate_args.finish()?,
             window: window_args.finish()?,
-            designer_controls: window_args.controls,
+            designer_controls: window_args.controls.for_preset(preset.unwrap_or_default()),
         },
     })
 }
@@ -901,7 +901,7 @@ fn parse_analyze_args(args: Vec<String>) -> Result<Command, String> {
             gates: gate_args.finish()?,
             design_certificate: design_certificate_args.finish()?,
             window: window_args.finish()?,
-            designer_controls: window_args.controls,
+            designer_controls: window_args.controls.for_preset(preset.unwrap_or_default()),
         },
     })
 }
@@ -2002,7 +2002,7 @@ fn prepare_response_design(
     };
     if execution.filter.preset == QualityPreset::Until40k {
         eprintln!(
-            "Until-40k cumulative quality budgets: {} coefficients, {} response terms, {} MPFR bits, {} candidates; unset coefficient/term budgets reserve four initial-bank equivalents above generic floors; explicit limits are never raised",
+            "Until-40k cumulative quality budgets: {} coefficients, {} response terms, {} MPFR bits, {} candidates; unset work/search budgets are unlimited within counter and representation ranges; explicit limits are never raised",
             request.limits.max_total_coefficients,
             request.limits.max_response_terms,
             request.limits.max_precision_bits,
@@ -2144,7 +2144,7 @@ fn execute(command: Command, frontend: Frontend) -> Result<(), Box<dyn Error>> {
         Command::Help => print!("{}", frontends::help(frontend)),
         Command::Version => println!("{} {}", frontend.name(), env!("CARGO_PKG_VERSION")),
         Command::BuildInfo => println!(
-            "{} {}; arch={}; os={}; pointer_bits={}; endian={}; cross_gmp={}; qemu_only={}",
+            "{} {}; arch={}; os={}; pointer_bits={}; endian={}; workers={}; cross_gmp={}; qemu_only={}",
             frontend.name(),
             env!("CARGO_PKG_VERSION"),
             env::consts::ARCH,
@@ -2155,6 +2155,7 @@ fn execute(command: Command, frontend: Frontend) -> Result<(), Box<dyn Error>> {
             } else {
                 "big"
             },
+            rayon::current_num_threads(),
             cfg!(feature = "cross-gmp"),
             matches!(option_env!("SEX_QEMU_VALIDATION_ONLY"), Some("1")),
         ),
@@ -2179,6 +2180,10 @@ fn execute(command: Command, frontend: Frontend) -> Result<(), Box<dyn Error>> {
                 summary.input_backend, summary.output_backend
             );
             eprintln!("streaming block: {} frame(s)", summary.block_frames);
+            eprintln!(
+                "parallel workers: {} (set RAYON_NUM_THREADS to override)",
+                rayon::current_num_threads()
+            );
             let signal = summary.signal_plan;
             eprintln!(
                 "signal: Q{}.{}; pre-rate DSP accumulator: {} bits (0 means no effects)",
@@ -2713,7 +2718,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(limits.max_attempts, 2);
                 assert_eq!(limits.max_total_coefficients, 11);
-                assert_eq!(limits.max_response_terms, 5_563_334_400);
+                assert_eq!(limits.max_response_terms, u64::MAX);
             }
         }
     }
@@ -3016,6 +3021,8 @@ mod tests {
                 output_rate: SampleRate::from_hz(48_000).unwrap(),
                 quality: QualityOptions {
                     preset: QualityPreset::Until40k,
+                    designer_controls: windows::Controls::default()
+                        .for_preset(QualityPreset::Until40k),
                     ..QualityOptions::default()
                 },
             })
