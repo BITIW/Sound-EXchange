@@ -1962,7 +1962,7 @@ fn same_rate_conversion_has_no_fir_to_qualify_even_under_tiny_limits() {
         .into_samples::<i32>()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(actual, samples);
+    assert_eq!(actual, samples.map(|sample| sample << 8));
     let plan = Command::new(env!("CARGO_BIN_EXE_sex"))
         .arg("plan")
         .arg(&input)
@@ -2213,10 +2213,13 @@ fn analyze_until_certificate_tap_limit_precedes_design_and_cache_writes() {
 }
 
 fn run_captured(input: &Path, output: &Path, options: &[&str]) -> std::process::Output {
-    let result = Command::new(env!("CARGO_BIN_EXE_sex"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sex"));
+    command.arg(input).arg(output);
+    if !options.contains(&"--bits") {
+        command.args(["--bits", "24"]);
+    }
+    let result = command
         .env("SEX_COEFFICIENT_CACHE", "off")
-        .arg(input)
-        .arg(output)
         .args(options)
         .output()
         .unwrap();
@@ -2900,7 +2903,7 @@ fn dc_overshoot_is_clipped_only_at_final_pcm_and_counted() {
         .into_samples::<i32>()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(samples, [-8_388_608, 8_388_607]);
+    assert_eq!(samples, [i32::MIN, i32::MAX]);
 }
 
 #[test]
@@ -3018,6 +3021,10 @@ fn run_sex_with(input: &Path, output: &Path, options: &[String]) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sex"));
     command.env("SEX_COEFFICIENT_CACHE", "off");
     command.arg(input);
+    // Legacy sample-code oracles below explicitly exercise PCM24 output.
+    if !options.iter().any(|option| option == "--bits") {
+        command.args(["--bits", "24"]);
+    }
     command.args(options);
     command.arg(output);
     let result = command.output().unwrap();
@@ -3026,6 +3033,205 @@ fn run_sex_with(input: &Path, output: &Path, options: &[String]) {
         "sex failed: {}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[test]
+fn default_output_is_pcm32_and_explicit_standard_depths_are_preserved() {
+    let case = CaseDirectory::new("default-pcm32");
+    let input = case.join("input.wav");
+    let source = [0, 1, -1, 8_388_607, -8_388_608];
+    write_pcm(&input, 1, &source);
+    for bits in [None, Some(8), Some(16), Some(24), Some(32)] {
+        let output = case.join(&format!("out-{bits:?}.wav"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sex"));
+        command.arg(&input).arg(&output).args(["--dither", "none"]);
+        if let Some(bits) = bits {
+            command.args(["--bits", &bits.to_string()]);
+        }
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let reader = hound::WavReader::open(output).unwrap();
+        assert_eq!(reader.spec().bits_per_sample, bits.unwrap_or(32));
+        assert_eq!(reader.spec().sample_format, hound::SampleFormat::Int);
+        if bits.is_none() || bits == Some(32) {
+            let samples = reader
+                .into_samples::<i32>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            assert_eq!(samples, source.map(|sample| sample << 8));
+        }
+    }
+}
+
+#[test]
+fn flac_8k_defaults_to_32_bits_and_invalid_width_fails_before_design() {
+    let case = CaseDirectory::new("flac-8k-default");
+    let input = case.join("input.flac");
+    let output = case.join("output.flac");
+    let explicit = case.join("explicit.flac");
+    let cache = case.join("cache");
+    let library = SndFileLibrary::load().unwrap();
+    let mut writer = library
+        .create(
+            &input,
+            AudioSpec {
+                channels: 1,
+                sample_rate: 44_100,
+                bits_per_sample: 24,
+            },
+            &AudioMetadata::default(),
+        )
+        .unwrap();
+    writer
+        .write_signed_pcm_frames(&[0, 1000, -1000, 500, 0])
+        .unwrap();
+    writer.finalize().unwrap();
+
+    fs::write(&output, b"existing output").unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_sex"))
+        .env("SEX_COEFFICIENT_CACHE", &cache)
+        .arg(&input)
+        .arg(&output)
+        .args(["-r", "8k", "--preset", "sane", "--bits", "3"])
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&rejected.stderr);
+    assert!(!rejected.status.success());
+    assert!(
+        report.contains("FLAC output supports 4..32-bit PCM"),
+        "{report}"
+    );
+    assert!(!report.contains("quality candidate"), "{report}");
+    assert!(!cache.exists());
+    assert_eq!(fs::read(&output).unwrap(), b"existing output");
+
+    for (path, bits) in [(&output, None), (&explicit, Some("32"))] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sex"));
+        command
+            .env("SEX_COEFFICIENT_CACHE", &cache)
+            .arg(&input)
+            .args(["-r", "8k", "--preset", "sane"])
+            .arg(path);
+        if let Some(bits) = bits {
+            command.args(["--bits", bits]);
+        }
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let reader = sexio_flac::FlacReader::open(path).unwrap();
+        assert_eq!(reader.spec().sample_rate, 8_000);
+        assert_eq!(reader.spec().bits_per_sample, 32);
+    }
+    assert_eq!(fs::read(output).unwrap(), fs::read(explicit).unwrap());
+}
+
+#[test]
+fn mp3_input_decodes_to_pcm32_and_is_chunk_invariant() {
+    let library = SndFileLibrary::load().expect("MP3 test requires libsndfile with MPEG support");
+    let case = CaseDirectory::new("mp3-input");
+    let input = case.join("tone.mp3");
+    fs::write(&input, include_bytes!("fixtures/tone.mp3")).unwrap();
+    let mut decoded = library.open(&input).unwrap();
+    assert!(decoded.is_mp3());
+    assert_eq!(decoded.spec().bits_per_sample, 32);
+    assert_eq!(decoded.spec().channels, 2);
+    let mut expected = Vec::new();
+    loop {
+        let chunk = decoded.read_frames(37).unwrap();
+        if chunk.frames == 0 {
+            break;
+        }
+        expected.extend(
+            chunk
+                .samples
+                .iter()
+                .map(|sample| (sample.raw() >> 32) as i32),
+        );
+    }
+    assert!(
+        expected
+            .iter()
+            .any(|sample| sample.unsigned_abs() > 1_000_000)
+    );
+    let mut previous = None;
+    for block in ["1", "4096"] {
+        let output = case.join(&format!("out-{block}.wav"));
+        let result = Command::new(env!("CARGO_BIN_EXE_sex"))
+            .arg(&input)
+            .arg(&output)
+            .args(["--block-frames", block])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("MP3 decoded to signed PCM32"));
+        let reader = hound::WavReader::open(&output).unwrap();
+        assert_eq!(reader.spec().bits_per_sample, 32);
+        assert_eq!(
+            reader
+                .into_samples::<i32>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let bytes = fs::read(&output).unwrap();
+        if let Some(previous) = &previous {
+            assert_eq!(&bytes, previous);
+        }
+        previous = Some(bytes);
+    }
+    let decoded_wave = case.join("decoded.wav");
+    let mut writer = hound::WavWriter::create(
+        &decoded_wave,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for sample in &expected {
+        writer.write_sample(*sample).unwrap();
+    }
+    writer.finalize().unwrap();
+    let mut normalized = None;
+    for (name, input) in [("mp3", &input), ("decoded", &decoded_wave)] {
+        let output = case.join(&format!("resampled-{name}.wav"));
+        let result = Command::new(env!("CARGO_BIN_EXE_sex"))
+            .env("SEX_COEFFICIENT_CACHE", "off")
+            .arg(input)
+            .arg(&output)
+            .args(["-r", "48000", "--preset", "fast", "--clip", "normalize"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let reader = hound::WavReader::open(output).unwrap();
+        assert_eq!(reader.spec().sample_rate, 48_000);
+        assert_eq!(reader.spec().bits_per_sample, 32);
+        let samples = reader
+            .into_samples::<i32>()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        if let Some(expected) = &normalized {
+            assert_eq!(&samples, expected);
+        }
+        normalized = Some(samples);
+    }
 }
 
 #[test]
@@ -3209,6 +3415,7 @@ fn flac_cli_preserves_integer_pcm_metadata_and_reproducible_bytes() {
         .env("SEX_COEFFICIENT_CACHE", "off")
         .arg(&input)
         .arg(&first)
+        .args(["--bits", "24"])
         .output()
         .unwrap();
     assert!(
@@ -3217,7 +3424,7 @@ fn flac_cli_preserves_integer_pcm_metadata_and_reproducible_bytes() {
         String::from_utf8_lossy(&first_run.stderr)
     );
     let stderr = String::from_utf8(first_run.stderr).unwrap();
-    let backend = format!("sexio-sndfile ({})", library.version().unwrap());
+    let backend = sexio_flac::BACKEND;
     assert!(stderr.contains(&format!("I/O backends: input {backend}; output {backend}")));
     run_sex_with(&input, &second, &[]);
     assert_eq!(fs::read(&first).unwrap(), fs::read(&second).unwrap());

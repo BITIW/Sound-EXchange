@@ -1,0 +1,10 @@
+[package]
+name = "sexio-flac"
+version = "0.2.0"
+edition = "2024"
+description = "Streaming integer FLAC I/O with bundled static libFLAC"
+
+[dependencies]
+libflac-sys = { version = "=0.3.4", default-features = false, features = ["build-flac"] }
+sexio = { path = "../sexio" }
+sexq = { path = "../sexq", default-features = false }

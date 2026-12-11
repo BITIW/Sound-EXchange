@@ -1,7 +1,7 @@
 # Audio I/O and metadata contract
 
-Status: normative for the current built-in WAVE and runtime-loaded libsndfile
-adapters.
+Status: normative for built-in WAVE, statically bundled FLAC, and runtime-loaded
+libsndfile adapters.
 
 ## Separation from signal processing
 
@@ -13,27 +13,40 @@ a float as the canonical sample representation.
 
 The built-in `hound` adapter handles integer PCM WAVE and retains support for
 declared widths from 1 through 32 bits. `sexio-sndfile` loads
-the platform libsndfile shared library at runtime and currently exposes:
+the platform libsndfile shared library at runtime for AIFF, MP3 and tagged WAVE.
+CLI FLAC input/output uses `sexio-flac`, statically bundled libFLAC 1.5.0:
 
 | Container | Input | Output |
 | --- | --- | --- |
 | WAVE | signed/unsigned 8-bit, PCM 16/24/32 | unsigned 8-bit, PCM 16/24/32 |
 | AIFF | signed 8-bit, PCM 16/24/32 | signed 8-bit, PCM 16/24/32 |
-| FLAC | integer subtypes reported by libsndfile | signed 8-bit, PCM 16/24 |
+| FLAC | signed integer PCM 4..32 bits | signed integer PCM 4..32 bits |
+| MP3 | decoded signed PCM32 through libsndfile MPEG support | not supported |
+
+CLI output defaults to 32-bit integer PCM for WAVE/AIFF/FLAC,
+independently of input depth.
+`--bits 8`, `--bits 16`, `--bits 24`, and `--bits 32` select the target depth.
+FLAC widths outside 4..32 bits are rejected before coefficient design or cache writes.
+Same-rate widening preserves sample values exactly without adding dither by
+default; rate conversion and depth reduction retain the preset dither policy.
 
 The CLI keeps the built-in writer for metadata-free WAVE, preserving the
-project's locked WAVE byte regressions. AIFF/FLAC and tagged WAVE output use the
-libsndfile adapter. Non-WAVE input currently uses libsndfile. WAVE audio samples
+project's locked WAVE byte regressions. AIFF and tagged WAVE output use the
+libsndfile adapter. FLAC uses the bundled codec for both input and output.
+WAVE audio samples
 still use the built-in integer adapter, while an optional read-only libsndfile
 probe imports known INFO tags. If the runtime library or a required symbol is
 absent, metadata-free WAVE processing remains available and the probe returns
 an empty metadata set.
 
-Float WAVE, double, Vorbis, and other lossy or float-decoded libsndfile subtypes
-are rejected by subtype before any sample enters the fixed-point path. This is
-intentional: adding a decoder later requires a separately documented
-reproducibility boundary rather than pretending its internal float operations
-are part of the exact Q model.
+MP3 (MPEG Layer III) is the supported lossy input exception. libsndfile decodes
+through its signed 32-bit integer API with clipping enabled to prevent decoder
+overshoot from wrapping. Those integers enter Q1.63 by an exact left shift of
+32 bits. The reported input depth of 32 describes this decoder boundary, not
+an MP3 source bit depth. Metadata supported by libsndfile is transferred as usual.
+Decoder internals may use floating point; MP3 reproducibility depends on the
+same libsndfile/decoder build. Backend reports label MP3 decoding explicitly.
+Float WAVE, double, Vorbis, and other unsupported subtypes remain rejected.
 
 ## Integer alignment
 
@@ -99,9 +112,10 @@ The loader tries `libsndfile.so.1`/`libsndfile.so` on ELF-style systems,
 `OsStr` through the byte-path API.
 
 PCM results, Q arithmetic, scheduling, dither, and metadata policy remain
-deterministic. Encoded AIFF/FLAC container bytes are regression-tested for
-repeatability with the same libsndfile runtime. Cross-version byte identity of
-an external FLAC encoder is not claimed. Every conversion report identifies
+deterministic. Encoded AIFF container bytes are regression-tested for
+repeatability with the same libsndfile runtime. FLAC uses a pinned encoder,
+fixed 4096-frame blocks and compression level 5; byte identity across input
+chunk sizes is tested. Every conversion report identifies
 both I/O backends; libsndfile-backed endpoints include the exact string returned
 by `sf_version_string`, while built-in WAVE endpoints identify the internal
 integer adapter explicitly.

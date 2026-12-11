@@ -69,6 +69,8 @@ The repository is intentionally being built from mathematical contracts outward:
   adapter, isolated from DSP;
 - `sexio-sndfile`: runtime-loaded libsndfile adapter for integer PCM WAVE/AIFF
   and lossless FLAC, including typed metadata transfer;
+- `sexio-flac`: statically bundled libFLAC 1.5.0 for streaming FLAC input/output,
+  including true 32-bit PCM, frame/MD5 verification and typed metadata;
 - `sex`: the CLI façade;
 - `sex-bench`: a deterministic native-versus-bigint execution benchmark;
 - `sex-fuzz`: a replayable property driver for ratios, chunks, channels,
@@ -148,9 +150,20 @@ sex analyze input.wav -r 48000 --preset sane --harmonics
 sex analyze input.wav -r 48000 --preset sane --refine-quality --certify --harmonics
 ```
 
-Float WAVE is rejected at the format boundary rather than becoming a canonical
-floating-point path. The libsndfile backend likewise admits only integer source
-subtypes; lossy/float-decoded formats do not silently enter the canonical path.
+WAVE/AIFF/FLAC output defaults to **32-bit signed integer PCM**. Select a smaller depth with
+`--bits 8`, `--bits 16`, or `--bits 24`; `--bits 32` is also accepted.
+FLAC uses statically bundled libFLAC 1.5.0 and supports 4..32 bits. No system
+libsndfile/libFLAC or external encoder process is needed for FLAC I/O. Building
+the bundled C library requires CMake and a C compiler; the resulting executable
+contains the codec. See [bundled FLAC](docs/bundled-flac.md).
+
+MP3 input is supported through system libsndfile with MPEG decoding enabled:
+`sex input.mp3 output.wav` or `sex input.mp3 -r 48000 output.wav --bits 24`.
+MP3 is decoded and saturated to signed PCM32 at the input boundary, then
+imported exactly into the fixed-point pipeline. Decoder internals may use
+floating point; reproducibility for MP3 is tied to the installed libsndfile
+and its decoder build. Input reports identify the MP3 boundary. Float WAVE
+and other unsupported lossy/float source subtypes remain rejected.
 Conversion output is written to a uniquely reserved sibling file and published
 only after the audio writer has finalized and synchronized it. A processing or
 codec error therefore removes the temporary file and leaves any existing output
@@ -159,7 +172,8 @@ Two-pass normalization verifies decoded PCM, frame counts and input properties
 across both passes; a changed source fails without publishing output. See the
 [input replay contract](docs/normalization-input-replay.md) for its scope.
 Every completion report names the input and output adapters. External
-AIFF/FLAC or tagged-WAVE endpoints include libsndfile's runtime version string,
+AIFF or tagged-WAVE endpoints include libsndfile's runtime version string;
+FLAC endpoints name the pinned bundled codec version,
 so a byte-reproducibility claim is tied to an identifiable codec backend.
 Rate-changing output defaults to the numerically specified
 `sane` preset; `--preset`, `--error-floor`, and `--precision` feed the exact

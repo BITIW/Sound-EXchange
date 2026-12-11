@@ -53,9 +53,9 @@ USAGE:
     sex analyze INPUT -r RATE [QUALITY OPTIONS] [--grid POINTS] [--certify]
 
 CURRENT MILESTONE:
-    Integer PCM WAVE, AIFF, and FLAC with deterministic fixed-point conversion.
-    WAVE uses the built-in adapter; AIFF/FLAC require system libsndfile at runtime.
-    Metadata known to libsndfile is preserved when both adapters support it.
+    Integer PCM WAVE, AIFF, FLAC output; MP3 input decoded to integer PCM32.
+    WAVE and FLAC codecs are built in; AIFF/MP3 use system libsndfile at runtime.
+    Known typed metadata is preserved when both adapters support it.
 
 OPTIONS:
     -r, --rate RATE      Exact Hz: 48000, 48k, 96000/2, 4.8e4
@@ -75,7 +75,7 @@ OPTIONS:
                         Planner-selected or explicit MPFR designer precision
     --signal-precision auto|BITS
                         Planner-selected or explicit signal fractional precision
-    --bits BITS         Output integer PCM width in 1..=32
+    --bits BITS         Output integer PCM width in 1..=32 (default: 32; FLAC supports 4..32)
     --gain RATIO        Non-negative linear gain, for example 1/2 or 4
     --dc-remove RATIO   First-order DC blocker radius in 0..1, for example 65535/65536
     --mix MATRIX        Exact output rows, for example '1/2,1/2' or '1,0;0,1'
@@ -1027,6 +1027,7 @@ enum PlannedDesign {
 }
 
 enum AudioReader {
+    Flac(sexio_flac::FlacReader),
     Wave {
         reader: WaveReader<BufReader<File>>,
         metadata: AudioMetadata,
@@ -1036,7 +1037,11 @@ enum AudioReader {
 
 impl AudioReader {
     fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
-        if is_wave_path(path) {
+        if sexio_sndfile::ContainerFormat::from_path(path)
+            == Some(sexio_sndfile::ContainerFormat::Flac)
+        {
+            Ok(Self::Flac(sexio_flac::FlacReader::open(path)?))
+        } else if is_wave_path(path) {
             let input = File::open(path)?;
             let reader = WaveReader::new(BufReader::new(input))?;
             let metadata = match SndFileLibrary::load() {
@@ -1054,6 +1059,7 @@ impl AudioReader {
 
     fn spec(&self) -> AudioSpec {
         match self {
+            Self::Flac(reader) => reader.spec(),
             Self::Wave { reader, .. } => reader.spec(),
             Self::SndFile(reader) => reader.spec(),
         }
@@ -1061,6 +1067,7 @@ impl AudioReader {
 
     fn metadata(&self) -> AudioMetadata {
         match self {
+            Self::Flac(reader) => reader.metadata().clone(),
             Self::Wave { metadata, .. } => metadata.clone(),
             Self::SndFile(reader) => reader.metadata().clone(),
         }
@@ -1068,13 +1075,23 @@ impl AudioReader {
 
     fn backend_identity(&self) -> Result<String, SndFileError> {
         match self {
+            Self::Flac(_) => Ok(sexio_flac::BACKEND.to_owned()),
             Self::Wave { .. } => Ok("sexio built-in integer WAVE".to_owned()),
-            Self::SndFile(reader) => Ok(format!("sexio-sndfile ({})", reader.library_version()?)),
+            Self::SndFile(reader) => Ok(format!(
+                "sexio-sndfile ({}{})",
+                reader.library_version()?,
+                if reader.is_mp3() {
+                    "; MP3 decoded to signed PCM32"
+                } else {
+                    ""
+                }
+            )),
         }
     }
 
     fn read_frames(&mut self, max_frames: usize) -> Result<InterleavedChunk, Box<dyn Error>> {
         match self {
+            Self::Flac(reader) => reader.read_frames(max_frames),
             Self::Wave { reader, .. } => Ok(reader.read_frames(max_frames)?),
             Self::SndFile(reader) => Ok(reader.read_frames(max_frames)?),
         }
@@ -1082,6 +1099,7 @@ impl AudioReader {
 }
 
 enum AudioWriter {
+    Flac(sexio_flac::FlacWriter),
     Wave(WaveWriter<BufWriter<File>>),
     SndFile(SndFileWriter),
 }
@@ -1092,7 +1110,13 @@ impl AudioWriter {
         spec: AudioSpec,
         metadata: &AudioMetadata,
     ) -> Result<Self, Box<dyn Error>> {
-        if is_wave_path(path) && metadata.entries().is_empty() {
+        if sexio_sndfile::ContainerFormat::from_path(path)
+            == Some(sexio_sndfile::ContainerFormat::Flac)
+        {
+            Ok(Self::Flac(sexio_flac::FlacWriter::create(
+                path, spec, metadata,
+            )?))
+        } else if is_wave_path(path) && metadata.entries().is_empty() {
             let output = File::create(path)?;
             Ok(Self::Wave(WaveWriter::new(BufWriter::new(output), spec)?))
         } else {
@@ -1109,6 +1133,7 @@ impl AudioWriter {
         overflow: OverflowPolicy,
     ) -> Result<(), Box<dyn Error>> {
         match self {
+            Self::Flac(writer) => writer.write_frames(interleaved, rounding, overflow),
             Self::Wave(writer) => Ok(writer.write_frames(interleaved, rounding, overflow)?),
             Self::SndFile(writer) => Ok(writer.write_frames(interleaved, rounding, overflow)?),
         }
@@ -1116,6 +1141,7 @@ impl AudioWriter {
 
     fn write_signed_pcm_frames(&mut self, interleaved: &[i64]) -> Result<(), Box<dyn Error>> {
         match self {
+            Self::Flac(writer) => writer.write_signed_pcm_frames(interleaved),
             Self::Wave(writer) => Ok(writer.write_signed_pcm_frames(interleaved)?),
             Self::SndFile(writer) => Ok(writer.write_signed_pcm_frames(interleaved)?),
         }
@@ -1123,6 +1149,7 @@ impl AudioWriter {
 
     fn backend_identity(&self) -> Result<String, SndFileError> {
         match self {
+            Self::Flac(_) => Ok(sexio_flac::BACKEND.to_owned()),
             Self::Wave(_) => Ok("sexio built-in integer WAVE".to_owned()),
             Self::SndFile(writer) => Ok(format!("sexio-sndfile ({})", writer.library_version()?)),
         }
@@ -1130,6 +1157,7 @@ impl AudioWriter {
 
     fn finalize(self) -> Result<WriteReport, Box<dyn Error>> {
         match self {
+            Self::Flac(writer) => writer.finalize(),
             Self::Wave(writer) => Ok(writer.finalize()?),
             Self::SndFile(writer) => Ok(writer.finalize()?),
         }

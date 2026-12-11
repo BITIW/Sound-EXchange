@@ -14,6 +14,7 @@ members = [
     "crates/sexfir",
     "crates/sexio",
     "crates/sexio-sndfile",
+    "crates/sexio-flac",
     "crates/sexplan",
     "crates/sexq",
     "crates/sexrate",
@@ -27,6 +28,7 @@ sexdsp = { path = "crates/sexdsp", features = ["bigint"] }
 sexfir = { path = "crates/sexfir" }
 sexio = { path = "crates/sexio" }
 sexio-sndfile = { path = "crates/sexio-sndfile" }
+sexio-flac = { path = "crates/sexio-flac" }
 sexplan = { path = "crates/sexplan" }
 sexq = { path = "crates/sexq" }
 sexrate = { path = "crates/sexrate" }

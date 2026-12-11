@@ -546,6 +546,14 @@ fn process_audio_with_reopen(
     let input_spec = reader.spec();
     let metadata = reader.metadata();
     validate_input_layout(input_spec, &quality)?;
+    let container = sexio_sndfile::ContainerFormat::from_path(output_path)
+        .ok_or(SndFileError::UnsupportedContainerExtension)?;
+    let output_bits = requested_bits.unwrap_or(32);
+    if container == sexio_sndfile::ContainerFormat::Flac && !(4..=32).contains(&output_bits) {
+        return Err(format!(
+            "FLAC output supports 4..32-bit PCM; use --bits 8 or a .wav output for {output_bits}-bit PCM"
+        ).into());
+    }
     let channels = quality
         .channel_mix
         .as_ref()
@@ -684,7 +692,7 @@ fn process_audio_with_reopen(
     let output_spec = AudioSpec {
         channels,
         sample_rate: output_rate,
-        bits_per_sample: requested_bits.unwrap_or(input_spec.bits_per_sample),
+        bits_per_sample: output_bits,
     };
     let block_frames = quality.block_frames.unwrap_or(4096);
     let mut summary = ProcessingSummary {
@@ -750,7 +758,9 @@ fn process_audio_with_reopen(
     };
     let mode = match quality.dither_mode {
         Some(mode) => mode,
-        None if resampling || requested_bits.is_some() => select_dither_mode(None, plan.dither)?,
+        None if resampling || output_spec.bits_per_sample < input_spec.bits_per_sample => {
+            select_dither_mode(None, plan.dither)?
+        }
         None => DitherMode::None,
     };
     let config = DitherConfig {

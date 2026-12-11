@@ -1,7 +1,7 @@
 //! Runtime-loaded libsndfile adapter for SeX.
 //!
 //! The dynamic/unsafe boundary is confined to `ffi`. Public processing uses
-//! Q1.63 samples and accepts only integer source encodings.
+//! Q1.63 samples. MP3 is decoded to signed PCM32 at the codec boundary.
 
 use sexio::{
     AudioIoError, AudioMetadata, AudioSpec, InterleavedChunk, MetadataEntry, MetadataKey,
@@ -107,7 +107,7 @@ impl fmt::Display for SndFileError {
             }
             Self::UnsupportedSourceEncoding(format) => write!(
                 f,
-                "libsndfile source subtype 0x{format:04x} is not integer PCM"
+                "libsndfile source subtype 0x{format:04x} is neither integer PCM nor supported MP3"
             ),
             Self::UnsupportedOutputWidth { container, bits } => write!(
                 f,
@@ -204,17 +204,21 @@ pub struct SndFileReader {
     spec: AudioSpec,
     metadata: AudioMetadata,
     state: ReaderState,
+    mp3: bool,
 }
 
 impl SndFileReader {
     fn open_with_api(api: Arc<ffi::Api>, path: &Path) -> Result<Self, SndFileError> {
         let (handle, info) = open_audio_path(&api, path, ffi::SFM_READ, ffi::SfInfo::default())?;
         let subtype = info.format & ffi::SF_FORMAT_SUBMASK;
+        let mp3 = info.format & ffi::SF_FORMAT_TYPEMASK == ffi::SF_FORMAT_MPEG
+            && subtype == ffi::SF_FORMAT_MPEG_LAYER_III;
         let bits_per_sample = match subtype {
             ffi::SF_FORMAT_PCM_S8 | ffi::SF_FORMAT_PCM_U8 => 8,
             ffi::SF_FORMAT_PCM_16 => 16,
             ffi::SF_FORMAT_PCM_24 => 24,
             ffi::SF_FORMAT_PCM_32 => 32,
+            ffi::SF_FORMAT_MPEG_LAYER_III if mp3 => 32,
             _ => {
                 let detail = subtype;
                 api.close(handle).ok();
@@ -222,6 +226,11 @@ impl SndFileReader {
             }
         };
         let spec_result = (|| {
+            if mp3 {
+                // MP3 synthesis can overshoot full scale. Saturate at the PCM
+                // decoder boundary rather than permitting integer wrap.
+                api.enable_decode_clipping(handle)?;
+            }
             Ok(AudioSpec {
                 channels: u16::try_from(info.channels)
                     .map_err(|_| SndFileError::FrameCountOverflow)?,
@@ -251,6 +260,7 @@ impl SndFileReader {
             spec,
             metadata,
             state: ReaderState::default(),
+            mp3,
         })
     }
 
@@ -264,6 +274,11 @@ impl SndFileReader {
 
     pub fn library_version(&self) -> Result<String, SndFileError> {
         self.api.version()
+    }
+
+    /// MP3 depth denotes the decoded PCM boundary, not a source bit depth.
+    pub const fn is_mp3(&self) -> bool {
+        self.mp3
     }
 
     pub const fn is_eof(&self) -> bool {
@@ -653,6 +668,9 @@ mod ffi {
     pub const SFM_READ: c_int = 0x10;
     pub const SFM_WRITE: c_int = 0x20;
     pub const SF_FORMAT_SUBMASK: c_int = 0x0000_ffff;
+    pub const SF_FORMAT_TYPEMASK: c_int = 0x0fff_0000;
+    pub const SF_FORMAT_MPEG: c_int = 0x0023_0000;
+    pub const SF_FORMAT_MPEG_LAYER_III: c_int = 0x0082;
     pub const SF_FORMAT_WAV: c_int = 0x0001_0000;
     pub const SF_FORMAT_AIFF: c_int = 0x0002_0000;
     pub const SF_FORMAT_FLAC: c_int = 0x0017_0000;
@@ -700,6 +718,7 @@ mod ffi {
     type SfSetString = unsafe extern "C" fn(*mut c_void, c_int, *const c_char) -> c_int;
     type SfFormatCheck = unsafe extern "C" fn(*const SfInfo) -> c_int;
     type SfVersionString = unsafe extern "C" fn() -> *const c_char;
+    type SfCommand = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, c_int) -> c_int;
 
     pub struct Api {
         _library: Library,
@@ -717,6 +736,7 @@ mod ffi {
         set_string: SfSetString,
         format_check: SfFormatCheck,
         version_string: SfVersionString,
+        command: SfCommand,
     }
 
     impl Api {
@@ -762,6 +782,7 @@ mod ffi {
             let set_string = symbol!("sf_set_string", SfSetString);
             let format_check = symbol!("sf_format_check", SfFormatCheck);
             let version_string = symbol!("sf_version_string", SfVersionString);
+            let command = symbol!("sf_command", SfCommand);
             Ok(Self {
                 _library: library,
                 #[cfg(not(windows))]
@@ -778,6 +799,7 @@ mod ffi {
                 set_string,
                 format_check,
                 version_string,
+                command,
             })
         }
 
@@ -813,6 +835,20 @@ mod ffi {
                 .map(Handle)
                 .ok_or_else(|| SndFileError::Open(self.error_raw(raw)))?;
             Ok((handle, info))
+        }
+
+        pub fn enable_decode_clipping(&self, handle: Handle) -> Result<(), SndFileError> {
+            // SAFETY: live owned handle; SFC_SET_CLIPPING takes no data buffer
+            // and the final integer argument selects clipping (SF_TRUE).
+            let enabled =
+                unsafe { (self.command)(handle.0.as_ptr(), 0x10C0, std::ptr::null_mut(), 1) };
+            if enabled == 1 {
+                Ok(())
+            } else {
+                Err(SndFileError::Read(
+                    "could not enable MP3 PCM32 saturation".to_owned(),
+                ))
+            }
         }
 
         pub fn close(&self, handle: Handle) -> Result<(), SndFileError> {
@@ -1278,6 +1314,7 @@ mod tests {
         // The first read must surface libsndfile's mode error, not report EOF.
         // Ownership is transferred, never duplicated; only the reader closes it.
         let mut reader = SndFileReader {
+            mp3: false,
             api: Arc::clone(&writer.api),
             handle: writer.handle.take(),
             spec,
